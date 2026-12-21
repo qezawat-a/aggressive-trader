@@ -1,0 +1,222 @@
+name: Release
+
+# Publishes a tag + GitHub Release on every run of this workflow.
+#
+#   push to main  -> auto-increment the patch version (v0.1.0 -> v0.1.1 -> ...)
+#   workflow_dispatch -> choose patch | minor | major, optionally as a pre-release
+#
+# It is deliberately idempotent. Re-running it on an already-released commit is a clean no-op
+# instead of a 422 "Reference already exists" failure, which is what would otherwise happen the
+# moment you press "Run workflow" twice.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Which part of the version to increment'
+        required: false
+        default: 'patch'
+        type: choice
+        options: [patch, minor, major]
+      prerelease:
+        description: 'Mark this as a pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write      # create tags and releases
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Tag and publish release
+    runs-on: ubuntu-latest
+    outputs:
+      tag:  ${{ steps.plan.outputs.tag }}
+      mode: ${{ steps.plan.outputs.mode }}
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0            # tags are needed to compute the next version
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      # ------------------------------------------------------------------ decide what to do
+      - name: Plan (skip / reuse tag / create new tag)
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUMP: ${{ github.event.inputs.bump || 'patch' }}
+        run: |
+          set -euo pipefail
+
+          # git (not `gh api /tags`, which paginates at 30) for an exact "tags on this commit".
+          existing=$(git tag --points-at "$GITHUB_SHA" \
+                       | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
+
+          if [ -n "$existing" ]; then
+            release_id=$(gh api "repos/${{ github.repository }}/releases/tags/${existing}" \
+                          --jq .id 2>/dev/null || echo "")
+            if [ -n "$release_id" ]; then
+              echo "mode=skip" >> "$GITHUB_OUTPUT"
+              echo "tag=$existing" >> "$GITHUB_OUTPUT"
+              echo "SKIP: $GITHUB_SHA is already released as $existing."
+              exit 0
+            fi
+            echo "mode=reuse" >> "$GITHUB_OUTPUT"
+            echo "tag=$existing" >> "$GITHUB_OUTPUT"
+            echo "REUSE: tag $existing exists but has no release — publishing it (skipping createRef)."
+            exit 0
+          fi
+
+          latest=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+          if [ -z "$latest" ]; then
+            echo "mode=new"    >> "$GITHUB_OUTPUT"
+            echo "tag=v0.1.0"  >> "$GITHUB_OUTPUT"
+            echo "NEW: no previous tags -> bootstrapping v0.1.0"
+            exit 0
+          fi
+
+          IFS=. read -r major minor patch <<< "${latest#v}"
+          case "$BUMP" in
+            major) major=$((major+1)); minor=0; patch=0 ;;
+            minor) minor=$((minor+1)); patch=0 ;;
+            *)     patch=$((patch+1)) ;;
+          esac
+          echo "mode=new"                  >> "$GITHUB_OUTPUT"
+          echo "tag=v${major}.${minor}.${patch}" >> "$GITHUB_OUTPUT"
+          echo "NEW: previous=$latest -> tag v${major}.${minor}.${patch} (bump=$BUMP)"
+
+      # ---------------------------------------------------------------- release-blocking tests
+      - name: Run self-tests (a failing suite blocks the release)
+        if: steps.plan.outputs.mode != 'skip'
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet -r requirements.txt
+          python -m compileall -q .
+          python selftest.py
+
+      - name: Verify Bitunix doc conformance
+        if: steps.plan.outputs.mode != 'skip'
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import re, pathlib
+          import config as C
+          # enums must stay exactly as documented
+          assert C.MARGIN_MODE == ("ISOLATION", "CROSS"), C.MARGIN_MODE
+          assert C.STOP_TYPE == ("MARK_PRICE", "LAST_PRICE"), C.STOP_TYPE
+          assert C.ORDER_SIDE == ("BUY", "SELL"), C.ORDER_SIDE
+          assert C.WS_KLINE_SUFFIX["15m"] == "15min", C.WS_KLINE_SUFFIX
+          assert C.REST_BASE_URL == "https://fapi.bitunix.com"
+
+          bad = []
+          for p in pathlib.Path('.').rglob('*.py'):
+              t = p.read_text(encoding='utf-8', errors='replace')
+              if 'ISOLATED' in t:
+                  bad.append(f"{p}: uses 'ISOLATED' — the Bitunix enum is ISOLATION")
+              if re.search(r'/futures/tp_sl/', t):
+                  bad.append(f"{p}: uses /tp_sl/ — the REST path is /tpsl/")
+          if bad:
+              raise SystemExit("doc-conformance failures:\n  " + "\n  ".join(bad))
+          print("doc-conformance OK")
+          PY
+
+      - name: Confirm DRY_RUN is still the default
+        if: steps.plan.outputs.mode != 'skip'
+        run: |
+          set -euo pipefail
+          python -c "import config; assert config.Config().dry_run is True; print('DRY_RUN default = True OK')"
+          if grep -rnE '^[[:space:]]*DRY_RUN[[:space:]]*=[[:space:]]*[Ff]alse' *.py; then
+            echo "ERROR: DRY_RUN must not default to False"; exit 1
+          fi
+
+      # ---------------------------------------------------------------- artifacts
+      - name: Package the project as a zip asset
+        if: steps.plan.outputs.mode != 'skip'
+        run: |
+          set -euo pipefail
+          tag="${{ steps.plan.outputs.tag }}"
+          mkdir -p dist
+          zip -qr "dist/bitunix-agent-${tag}.zip" . \
+              -x '.git/*' 'fixtures/*' 'dist/*' '.github/*' \
+                 '*/__pycache__/*' '__pycache__/*' '*.pyc' 'trades.jsonl' '.env' '.venv/*'
+          sha256sum "dist/bitunix-agent-${tag}.zip" | tee dist/SHA256SUMS.txt
+          ls -la dist
+
+      # ---------------------------------------------------------------- tag + release
+      - name: Create the tag
+        if: steps.plan.outputs.mode == 'new'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const tag = '${{ steps.plan.outputs.tag }}';
+            await github.rest.git.createRef({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              ref:   `refs/tags/${tag}`,
+              sha:   context.sha,
+            });
+            core.info(`created annotated ref ${tag} -> ${context.sha}`);
+
+      - name: Publish the release
+        if: steps.plan.outputs.mode != 'skip'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.plan.outputs.tag }}
+          name: ${{ steps.plan.outputs.tag }}
+          prerelease: ${{ github.event.inputs.prerelease == 'true' }}
+          make_latest: 'true'
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            Automated build from \`${{ github.ref_name }}\` @ \`${GITHUB_SHA}\`.
+
+            Bitunix Futures trading agent — hybrid REST polling + WebSocket streaming, dynamic
+            low-minimum symbol scanner, isolated-margin max-leverage executor with TP/SL attached
+            on the entry order.
+
+            ### Release gate (all ran in this workflow)
+            - \`python selftest.py\` — offline suite
+            - Bitunix enum / path conformance check (\`ISOLATION\`, \`MARK_PRICE\`, \`/tpsl/\`)
+            - \`DRY_RUN\` must still default to \`true\`
+
+            ### Assets
+            - \`bitunix-agent-${{ steps.plan.outputs.tag }}.zip\` — source + docs
+            - \`SHA256SUMS.txt\` — integrity check
+
+            Market fixtures are intentionally **not** committed; recreate them with
+            \`python fetch_fixtures.py\` (public endpoints, no API key needed).
+
+            ### Before you use it
+            \`DRY_RUN=true\` is the default. Live trading places real leveraged orders that can
+            lose your entire balance. Read the logged signed payload first, and see
+            \`VERIFICATION.md\` / \`README.md\` for what is and is not verified.
+
+      - name: Summary
+        if: always()
+        run: |
+          mode="${{ steps.plan.outputs.mode }}"
+          tag="${{ steps.plan.outputs.tag }}"
+          {
+            echo "### Release — \`${mode}\`"
+            if [ "$mode" = "skip" ]; then
+              echo "Nothing to do: \`${GITHUB_SHA}\` is already released as \`${tag}\`."
+            else
+              echo "- Tag: \`${tag}\`"
+              echo "- Commit: \`${GITHUB_SHA}\`"
+              echo "- Assets: zip + SHA256SUMS"
+            fi
+            echo "- [Run log](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+          } >> "$GITHUB_STEP_SUMMARY"

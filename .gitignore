@@ -1,0 +1,23 @@
+# secrets — never commit
+.env
+.env.local
+*.key
+
+# runtime output
+trades.jsonl
+*.log
+logs/
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+
+# Market fixtures are cached public-API responses, ~440 KB / 23 files.
+# They are NOT committed — regenerate any time with (no API key required):
+#     python fetch_fixtures.py BTCUSDT ETHUSDT SOLUSDT XRPUSDT DOGEUSDT LINKUSDT AKEUSDT
+# Without them `paper`/`backtest` still run using the built-in offline contract universe.
+fixtures/
