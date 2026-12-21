@@ -32,6 +32,22 @@ from config import Config
 from strategy import Decision
 from symbol_scanner import SymbolScanner, dec
 
+
+def _snap_clamp(sl_px, entry, risk, action, tick, precision):
+    """Move the stop to a tick-expressible level strictly between entry and liquidation."""
+    import math
+    t = tick or 10 ** -max(int(precision), 0)
+    target = (entry - risk) if action == "LONG" else (entry + risk)
+    if action == "LONG":
+        v = math.ceil(target / t) * t        # snap toward entry -> stays above liq
+        if v >= entry:
+            v = entry - t
+    else:
+        v = math.floor(target / t) * t
+        if v <= entry:
+            v = entry + t
+    return f"{v:.{max(int(precision), 0)}f}"
+
 log = logging.getLogger("bitunix.executor")
 
 
@@ -97,7 +113,10 @@ class Executor:
         except BitunixError as exc:
             notes.append(f"read settings failed ({exc.code}); will still attempt set")
             cur = {}
-        want_mode = "ISOLATION"                      # [doc] ISOLATION|CROSS — not "ISOLATED"
+        # [doc] ISOLATION | CROSS — never "ISOLATED". CROSS lets the whole balance back the
+        # position, so the liquidation distance is equity/notional rather than 1/L.
+        want_mode = str(getattr(self.cfg, "margin_mode", "CROSS")).upper()
+        assert want_mode in ("ISOLATION", "CROSS"), want_mode
         applied = int(to_float(cur.get("leverage"), 0))
         if str(cur.get("marginMode", "")).upper() != want_mode:
             if self.cfg.dry_run:
@@ -189,17 +208,19 @@ class Executor:
                               reason=(f"PRE-FLIGHT veto: qty {qty} @ {ref:.6g} needs "
                                       f"{need_margin + need_fees:.6f} margin+fees but only "
                                       f"{balance:.6f} available (would be error 20003)"))
+        mode = str(getattr(self.cfg, "margin_mode", "CROSS")).upper()
         # Tier sanity: confirm the notional we are about to send still sits in a tier whose
         # ceiling allows this leverage. If the tier ceiling is lower, liquidation is closer
         # than the strategy's tier-1 arithmetic assumed, so re-check before submitting.
         ceiling = spec.tier_leverage_ceiling(qty * ref)
         if ceiling and ceiling < spec.effective_leverage:
-            real = max(0.0, (1.0 / ceiling) - spec.maint_margin_rate)
-            limit2 = real * self.cfg.liq_safety_fraction
+            real = (spec.liquidation_distance_pct(mode, balance, qty * ref)
+                    if mode == "CROSS"
+                    else max(0.0, (1.0 / ceiling) - spec.maint_margin_rate))
             log.warning("%s: notional %.2f falls in a tier capped at %dx (assumed %dx); "
                         "liquidation distance shrinks to %.4f", spec.symbol,
                         qty * ref, ceiling, spec.effective_leverage, real)
-            if decision.sl_distance_pct >= limit2:
+            if decision.sl_distance_pct > real:   # doc rule: only block if the stop reaches liq
                 return ExecResult(False, self.cfg.dry_run,
                                   reason=(f"PRE-FLIGHT veto: at {qty * ref:.2f} notional the "
                                           f"tier ceiling is {ceiling}x, so liquidation is only "
@@ -225,22 +246,45 @@ class Executor:
         # then require the stop to sit strictly inside it. This runs on EVERY entry, not only
         # when the leverage changed — a stale assumption here is exactly what turns a
         # "protected" position into error 30024/30025 or a liquidation.
-        verified_liq = spec.liquidation_distance_pct()
+        verified_liq = spec.liquidation_distance_pct(
+            mode, balance, (decision.entry_ref or spec.last_price) * qty)
         if verified_liq <= 0:
             return ExecResult(False, self.cfg.dry_run,
-                              reason=(f"PRE-FLIGHT veto: cannot compute a liquidation distance "
-                                      f"for {spec.symbol} at {spec.applied_leverage}x with "
-                                      f"mmr {spec.maint_margin_rate}"))
-        limit = verified_liq * self.cfg.liq_safety_fraction
-        if decision.sl_distance_pct >= limit:
-            return ExecResult(False, self.cfg.dry_run,
-                              reason=(f"PRE-FLIGHT veto: stop is {decision.sl_distance_pct:.3%} "
-                                      f"but applied {spec.applied_leverage}x only allows "
-                                      f"<{limit:.3%} (liquidation distance "
-                                      f"{verified_liq:.3%}); docs errors 30024/30025"))
+                              reason=(f"cannot compute a liquidation distance for {spec.symbol} "
+                                      f"at {spec.applied_leverage}x with mmr "
+                                      f"{spec.maint_margin_rate}"))
+        entry_ref = decision.entry_ref or 0.0
+        liq_px = (entry_ref * (1 - verified_liq) if decision.action == "LONG"
+                  else entry_ref * (1 + verified_liq))
+        sl_px = decision.sl_price
+        # Docs 30024/30025: the LONG stop must be ABOVE liqPrice, the SHORT stop BELOW it.
+        outside = ((decision.action == "LONG" and sl_px <= liq_px)
+                   or (decision.action == "SHORT" and sl_px >= liq_px))
+        if outside:
+            # Re-clamp into the verified window instead of giving up: the leverage the exchange
+            # actually applied may be lower than assumed, which moves liquidation CLOSER.
+            legal = verified_liq * self.cfg.liq_safety_fraction
+            tick = spec.price_tick or 0.0
+            new_dist = min(decision.sl_distance_pct, legal)
+            min_frac = (tick / entry_ref) if entry_ref > 0 else 0.0
+            if new_dist <= min_frac:
+                return ExecResult(False, self.cfg.dry_run,
+                                  reason=(f"PRE-FLIGHT: applied {spec.applied_leverage}x puts "
+                                          f"liquidation at {liq_px:.6g}, only {verified_liq:.3%} "
+                                          f"away — no price tick fits between entry and liq"))
+            risk = entry_ref * new_dist
+            snapped = _snap_clamp(sl_px, entry_ref, risk, decision.action, tick,
+                                  spec.quote_precision)
+            log.warning("%s: stop re-clamped %.6g -> %.6g (applied leverage %dx moved "
+                        "liquidation closer; documented window 30024/30025)",
+                        spec.symbol, sl_px, snapped, spec.applied_leverage)
+            decision.sl_price = float(snapped)
+            decision.sl_price_str = str(snapped)
+            decision.sl_distance_pct = new_dist
+            decision.stop_clamped = True
         if decision.liq_distance_pct and abs(decision.liq_distance_pct - verified_liq) > 1e-9:
-            log.warning("%s: liquidation distance moved %.4f -> %.4f between signal and submit",
-                        spec.symbol, decision.liq_distance_pct, verified_liq)
+            log.info("%s: liquidation distance refined %.4f -> %.4f after leverage read-back",
+                     spec.symbol, decision.liq_distance_pct, verified_liq)
         is_hedge = self.hedge_mode()
         qty_s = dec(qty, spec.base_precision)
         client_id = f"bu{int(time.time())}{uuid.uuid4().hex[:10]}"
