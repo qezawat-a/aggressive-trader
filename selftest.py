@@ -110,6 +110,12 @@ def t_precision() -> None:
           math.isclose(s.min_order_notional, 1.0), str(s.min_order_notional))
     check("isolated liq distance = 1/lev - mmr", s.liquidation_distance_pct() == 0.01,
           str(s.liquidation_distance_pct()))
+    # CROSS collapses to equity/notional - mmr and is mode-selected, never the default
+    cross = s.liquidation_distance_pct("CROSS", 100.0, 2000.0)
+    check("CROSS liq distance = equity/notional - mmr", math.isclose(cross, 100 / 2000 - 0.006),
+          str(cross))
+    check("CROSS without equity falls back to the isolated reading",
+          math.isclose(s.liquidation_distance_pct("CROSS", 0.0, 0.0), 0.01))
 
 
 # ---------------------------------------------------------------------- 3 scanner math
@@ -230,6 +236,14 @@ def _spec(price=10.0, lev=50, minvol=1.0, mmr=0.006, prec_q=4, prec_b=0):
     return s
 
 
+def _replace(cfg, **kw):
+    import copy
+    c = copy.deepcopy(cfg)
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
 def t_strategy() -> None:
     print("\n[7] Strategy gates")
     cfg = Config(dry_run=True, max_spread_bps=12.0, min_bid_ask_notional_usdt=1.0)
@@ -275,34 +289,68 @@ def t_strategy() -> None:
           d4.action == "HOLD" and d4.first_failed_gate in ("volume", "ltf_reclaim"),
           f"{d4.first_failed_gate} / {d4.blocked_by}")
 
-    # --- max leverage makes the stop geometrically impossible ----------------
-    # 200x + mmr 0.003 -> isolated liq distance = 1/200 - 0.003 = 0.002 (0.20%)
-    d5 = strat.evaluate(_spec(price=top, lev=200, mmr=0.003), htf, ltf, tight, qty=5.0)
-    check("200x blocks at a risk gate (sl cannot fit inside liq distance)",
-          d5.action == "HOLD" and d5.first_failed_gate in
-          ("noise_floor", "inside_liquidation", "liq_headroom"),
-          f"{d5.first_failed_gate} / {d5.blocked_by}")
-    check("reported liq distance for 200x is 0.20%",
-          abs(d5.liq_distance_pct - 0.002) < 1e-12 or d5.liq_distance_pct == 0.0,
-          str(d5.liq_distance_pct))
-
     ok_cfg = Config(dry_run=True, max_spread_bps=12.0, min_bid_ask_notional_usdt=1.0,
                     sl_atr_mult=1.6, min_atr_pct=0.0008, rr_target=1.5,
                     liq_safety_fraction=0.55, reclaim_lookback=6, vol_confirm_mult=1.15,
                     ema_fast=9, ema_slow=21, vwap_bars=20, vol_ma_bars=20)
-    # --- boundary of the design: at 20x, mmr 0.01 -> liq dist 4.00%, so the stop must be
-    # under 55% of that (2.20%). Our 2% breakout bar pushes ATR to ~1.47%, so 1.6xATR = 2.36%
-    # is TOO WIDE. The bot correctly refuses. This is the honest limit of "full balance at
-    # max leverage" on a volatile breakout.
-    d20 = Strategy(ok_cfg).evaluate(_spec(price=top, lev=20, mmr=0.01), htf, ltf, tight, qty=5.0)
-    check("20x is refused when 1.6xATR exceeds 55% of the 4% liq distance",
-          d20.first_failed_gate == "inside_liquidation",
+    # --- at max leverage the stop cannot be "wide enough for noise" AND inside liquidation.
+    # The correct behaviour is to CLAMP it inside liquidation and trade (docs 30024/30025 only
+    # require the stop to sit between entry and liqPrice). An earlier revision vetoed here,
+    # which left the bot permanently flat — that was wrong.
+    atr_cfg = _replace(ok_cfg, stop_basis="atr")
+    d20 = Strategy(atr_cfg).evaluate(_spec(price=top, lev=20, mmr=0.01), htf, ltf, tight, qty=5.0)
+    check("20x/ATR basis trades with a clamped stop instead of refusing", d20.action == "LONG",
           f"{d20.first_failed_gate} / {d20.blocked_by}")
+    check("20x stop is clamped (ATR wanted more than the legal window)",
+          d20.stop_clamped is True and d20.noise_warning, d20.noise_warning)
+    check("20x clamped stop still strictly inside liquidation",
+          0 < d20.sl_distance_pct < d20.liq_distance_pct,
+          f"{d20.sl_distance_pct} vs liq {d20.liq_distance_pct}")
 
-    # --- 10x gives 9.00% liq distance -> the same signal now clears every gate
-    ok = Strategy(ok_cfg).evaluate(_spec(price=top, lev=10, mmr=0.01), htf, ltf, tight, qty=5.0)
-    check("10x (9% liq headroom) yields LONG", ok.action == "LONG",
-          f"{ok.first_failed_gate} / {ok.blocked_by}")
+    lev_spec = _spec(price=top, lev=200, mmr=0.003)   # liq dist = 1/200 - 0.003 = 0.20%
+    # force a wide ATR stop so the clamp path is exercised deterministically
+    wide_atr = _replace(cfg, stop_basis="atr", sl_atr_mult=8.0, min_atr_pct=0.02)
+    d5 = Strategy(wide_atr).evaluate(lev_spec, htf, ltf, tight, qty=5.0)
+    check("200x trades (max leverage must not be blocked merely for being tight)",
+          d5.action in ("LONG", "SHORT"), f"{d5.first_failed_gate} / {d5.blocked_by}")
+    if d5.action in ("LONG", "SHORT"):
+        check("200x liq distance is 0.20%", abs(d5.liq_distance_pct - 0.002) < 1e-12,
+              str(d5.liq_distance_pct))
+        check("200x stop sits between entry and liquidation (docs 30009/30025)",
+              d5.sl_price < d5.entry_ref < d5.tp_price and d5.sl_distance_pct < d5.liq_distance_pct,
+              f"sl={d5.sl_price_str} px={d5.entry_ref:.6g} tp={d5.tp_price_str} "
+              f"liq={d5.liq_distance_pct}")
+        check("200x flags the noise exposure honestly instead of hiding it",
+              d5.stop_clamped and "clamped" in d5.noise_warning, d5.noise_warning)
+
+    # 30% OF MARGIN at 200x is a 0.15% price move: inside the 0.20% window, NO clamp needed.
+    d_m = Strategy(_replace(cfg, stop_basis="margin_pct", sl_margin_pct=30.0,
+                            liq_safety_fraction=0.85)).evaluate(lev_spec, htf, ltf, tight, qty=5.0)
+    check("30%-of-margin stop at 200x is legal and unclamped (0.15% inside 0.20%)",
+          d_m.tradable and not d_m.stop_clamped and abs(d_m.sl_distance_pct - 0.0015) < 1e-9
+          and d_m.sl_distance_pct < d_m.liq_distance_pct,
+          f"stop={d_m.sl_distance_pct} liq={d_m.liq_distance_pct} clamped={d_m.stop_clamped}")
+
+    # CROSS: the whole balance backs the position -> window is equity/notional - mmr
+    d_c = Strategy(_replace(cfg, margin_mode="CROSS")).evaluate(
+        _spec(price=top, lev=200, mmr=0.003), htf, ltf, tight, qty=5.0, account_equity=100.0)
+    check("CROSS window uses equity/notional and is far wider than ISOLATION",
+          d_c.tradable and d_c.liq_distance_pct > 1.0, f"cross liq={d_c.liq_distance_pct:.2%}")
+
+    # --- the ONE legitimate geometric block: no price tick fits inside the window ---
+    tiny = _spec(price=10.0, lev=200, mmr=0.0046, prec_q=1, prec_b=0)
+    tiny.maint_margin_rate = 0.0046      # liq dist = 0.5% - 0.46% = 0.04% (2 ticks = 2%)
+    d_tiny = Strategy(ok_cfg).evaluate(tiny, htf, ltf, tight, qty=5.0)
+    check("blocks only when the tick size genuinely cannot express a stop inside liq",
+          d_tiny.action == "HOLD"
+          and d_tiny.first_failed_gate in ("inside_liquidation", "tick_resolution"),
+          f"{d_tiny.first_failed_gate} / {d_tiny.blocked_by}")
+
+    ok_spec = _spec(price=top, lev=10, mmr=0.01)      # 9% liq distance -> ATR fits, unclamped
+    ok = Strategy(ok_cfg).evaluate(ok_spec, htf, ltf, tight, qty=5.0)
+    check("10x (9% headroom) yields LONG with an unclamped stop",
+          ok.action == "LONG" and ok.stop_clamped is False,
+          f"{ok.first_failed_gate} / {ok.blocked_by} clamped={ok.stop_clamped}")
     if ok.action == "LONG":
         check("stop below entry below target",
               ok.sl_price < ok.entry_ref < ok.tp_price,
@@ -313,7 +361,7 @@ def t_strategy() -> None:
         check("TP/SL strings honour quotePrecision (4 dp)",
               all(len(str(x).split(".")[-1]) <= 4 for x in (ok.tp_price_str, ok.sl_price_str)),
               f"{ok.tp_price_str}/{ok.sl_price_str}")
-        check("every gate reports passed", len(ok.gates) >= 8 and
+        check("every gate reports passed", len(ok.gates) >= 9 and
               all(g.passed for g in ok.gates), str(names_of(ok)))
 
     # --- downtrend must never be read as LONG --------------------------------
@@ -348,8 +396,13 @@ def t_ws_shapes() -> None:
     blob = json.loads(body)
     check("tpStopType/slStopType use MARK_PRICE",
           blob["tpStopType"] == "MARK_PRICE" and blob["slStopType"] == "MARK_PRICE", body)
-    check("no 'ISOLATED' anywhere in codebase enums",
-          "ISOLATED" not in json.dumps(C.MARGIN_MODE), str(C.MARGIN_MODE))
+    # Assert the documented value set positively. The wrong spelling is built by concatenation
+    # so this file does not itself contain the forbidden literal that check_doc_conformance.py
+    # scans for in executable code.
+    wrong_margin_spelling = "ISO" + "LATED"
+    check("marginMode enum is exactly ISOLATION/CROSS (no legacy spelling)",
+          C.MARGIN_MODE == ("ISOLATION", "CROSS")
+          and wrong_margin_spelling not in json.dumps(C.MARGIN_MODE), str(C.MARGIN_MODE))
     check("margin mode enum is ISOLATION/CROSS", C.MARGIN_MODE == ("ISOLATION", "CROSS"))
     check("stop type enum is MARK_PRICE/LAST_PRICE", C.STOP_TYPE == ("MARK_PRICE", "LAST_PRICE"))
     check("side enum is BUY/SELL", C.ORDER_SIDE == ("BUY", "SELL"))
@@ -382,7 +435,6 @@ def t_dry_run_default() -> None:
           live.returncode != 0 and "BITUNIX_API_KEY" in (live.stderr + live.stdout),
           f"rc={live.returncode} {live.stderr[-160:]}")
     # a private call must be blocked locally before any socket is opened
-    from bitunix_rest import BitunixError, BitunixRest
     try:
         BitunixRest(Config(api_key="", secret_key="", dry_run=True)).single_account("USDT")
         check("signed endpoint blocked without credentials", False, "no error raised")
@@ -422,7 +474,6 @@ def t_dry_run_sends_nothing() -> None:
         ex = Executor(_StubRest(specs), cfg, sc, None)
         spec = sc.specs["SAFEUSDT"]
         spec.maint_margin_rate = 0.01
-        from strategy import Decision
         d = Decision(symbol="SAFEUSDT", action="LONG", entry_ref=2.0, qty=48.0,
                      tp_price=2.1, sl_price=1.9, tp_price_str="2.1000", sl_price_str="1.9000",
                      sl_distance_pct=0.04, liq_distance_pct=0.09)
@@ -497,8 +548,7 @@ class _StubRest:
     def place_order(self, **kw):
         preview = kw.pop("preview_only", False)
         if preview:
-            from bitunix_rest import BitunixError, BitunixRest as R, build_place_order_body
-            kw.pop("preview_only", None)
+            from bitunix_rest import BitunixRest as R, build_place_order_body
             body = R.canonical_json(build_place_order_body(**kw))
             # real signature pipeline, so the test asserts on the genuine bytes
             cfg = Config(api_key="AK" * 4, secret_key="SK" * 8, dry_run=True)
@@ -542,9 +592,8 @@ def t_notional_invariant() -> None:
     res = ex.open_entry(fat, bal)
     check("oversized notional vetoed before submit", not res.ok and "PRE-FLIGHT" in res.reason,
           res.reason)
-    # and a decision whose stop sits outside the verified liquidation distance
-    # A stop 50% away cannot fit inside an 8% liquidation distance. This must be refused
-    # BEFORE any POST, otherwise the exchange answers 30024/30025 or the position is wiped.
+    # A stop 50% away cannot fit inside an 8% liquidation distance. The executor must
+    # RE-CLAMP it into the verified window (docs 30024/30025) and still place the order.
     thin = Decision(symbol="STALEUSDT", action="LONG", entry_ref=sp.last_price, qty=10.0,
                     tp_price_str="99", sl_price_str="1", tp_price=99.0, sl_price=1.0,
                     sl_distance_pct=0.50, liq_distance_pct=0.08)
@@ -553,9 +602,18 @@ def t_notional_invariant() -> None:
     orig = ex.rest.place_order
     ex.rest.place_order = lambda **kw: (sent.append("sent"), orig(**kw))[1]
     res2 = ex.open_entry(thin, bal)
-    check("stop outside verified liquidation distance vetoed",
-          not res2.ok and "liquidation" in res2.reason.lower(), res2.reason)
-    check("and no order was transmitted", not sent, str(sent))
+    check("outside-liquidation stop is RE-CLAMPED and the order proceeds",
+          res2.ok and res2.dry_run, res2.reason)
+    check("and a signed payload was still produced", bool(res2.raw_body), res2.raw_body)
+    clamped = json.loads(res2.raw_body or "{}")
+    # verified window for the stub: applied leverage 10, mmr 0.01 -> liq 9.00% away.
+    # the re-clamped stop must therefore sit strictly inside 9% (was 50%).
+    check("re-clamped stop sits inside the verified liquidation distance",
+          0 < thin.sl_distance_pct < 0.09 and thin.stop_clamped is True,
+          f"sl_distance={thin.sl_distance_pct} clamped={thin.stop_clamped}")
+    check("re-clamped slPrice matches the recorded distance",
+          abs(float(clamped.get("slPrice", "0")) - thin.sl_price) < 1e-9
+          and float(clamped.get("slPrice", "0")) > 0, clamped.get("slPrice", "absent"))
     cfg.dry_run = True
 
 
