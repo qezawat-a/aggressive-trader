@@ -8,11 +8,15 @@ Every gate must pass or the answer is a flat HOLD. The gates, in order:
   4. htf trend   : 15m EMA(fast) vs EMA(slow) AND close vs rolling VWAP must agree
   5. ltf trigger : 5m momentum reclaim of the recent swing high/low
   6. volume      : 5m baseVol >= cfg.vol_confirm_mult x ATR-window average
-  7. risk geometry: SL distance >= noise floor AND strictly < cfg.liq_safety_fraction
-                    x isolated liquidation distance for the leverage tier
-  8. headroom    : liquidation distance >= LIQ_HEADROOM_FLOOR
+  7. risk geometry: stop is CLAMPED to sit inside the isolated liquidation distance
+                     (docs 30024 / 30025 require liqPrice < SL < entry for a LONG) — the trade
+                     is still taken, and stop_clamped / noise_warning record the compromise
+  8. tick fit    : a stop must be expressible in the symbol's price tick, otherwise the
+                     contract is genuinely untradeable at that leverage
 
-Gate 7 is the one that will usually veto at max leverage — that is arithmetic, not a bug.
+Nothing in the Bitunix docs rejects a tight stop; they only require it to lie between entry and
+liquidation price. So gate 7 tightens the stop to fit and trades, and gate 8 refuses only when the
+symbol's price tick is too coarse to express any stop inside that window.
 """
 from __future__ import annotations
 
@@ -22,10 +26,6 @@ from symbol_scanner import SymbolSpec, dec
 from config import Config
 
 log = logging.getLogger("bitunix.strategy")
-
-# Below this isolated liquidation headroom we refuse to trade at all, because a stop that
-# clears candle noise and still fits inside liq distance is geometrically impossible.
-LIQ_HEADROOM_FLOOR = 0.010  # default; overridable via cfg.liq_headroom_floor
 
 
 @dataclass
@@ -52,6 +52,8 @@ class Decision:
     spread_bps: float = 0.0
     blocked_by: str = ""
     stale_price_warning: bool = False
+    stop_clamped: bool = False          # ATR-preferred stop did not fit inside liquidation
+    noise_warning: str = ""
     reward_risk: float = 0.0
 
     @property
@@ -72,7 +74,8 @@ class Decision:
             return (f"{self.action} {self.symbol} qty={self.qty:g} "
                     f"entry~{self.entry_ref:.6g} tp={self.tp_price_str} sl={self.sl_price_str} "
                     f"(risk {self.sl_distance_pct:.2%} / liq {self.liq_distance_pct:.2%}, "
-                    f"reward:risk {self.reward_risk:.2f}, spread {self.spread_bps:.1f}bps)")
+                    f"reward:risk {self.reward_risk:.2f}, spread {self.spread_bps:.1f}bps"
+                    + (f"  [! {self.noise_warning}]" if self.stop_clamped else ""))
         return f"HOLD {self.symbol} — blocked at [{self.first_failed_gate}] {self.blocked_by}"
 
 
@@ -181,7 +184,8 @@ class Strategy:
         if mid > 0 and spec.last_price > 0:
             drift = abs(mid - spec.last_price) / spec.last_price
             if drift > 0.02:
-                stale = f" [WARN spec price stale: {spec.last_price:.6g} vs book {mid:.6g} "                         f"({drift:.1%}) — refresh before trading]"
+                stale = (f" [WARN spec price stale: {spec.last_price:.6g} vs book {mid:.6g} "
+                       f"({drift:.1%}) — refresh before trading]")
 
         # -- 1 tradable ---------------------------------------------------------
         if not gate("tradable", spec.symbol_status == "OPEN" and px > 0 and qty > 0,
@@ -262,39 +266,49 @@ class Strategy:
                     f"(need x{cfg.vol_confirm_mult})"):
             return d
 
-        # -- risk geometry ------------------------------------------------------
+        # -- risk geometry: CLAMP the stop inside liquidation (docs 30024 / 30025) --------
+        # The only real constraints on a LONG stop are geometric:
+        #     liqPrice  <  SL  <  entry        (docs 30025 + 30009)
+        # and for a SHORT:  entry < SL < liqPrice (docs 30024 + 30010),
+        # plus the level must be expressible in the symbol's price tick and not sit so close to
+        # mark price that the exchange rejects it as "may be triggered immediately" (30005).
+        #
+        # "Wide enough to avoid candle noise" is a PREFERENCE, not an exchange rule. When the
+        # preferred stop is wider than the legal window we TIGHTEN it to fit and trade, we do
+        # not refuse. A tight stop caps the loss; refusing to trade is not risk reduction, it is
+        # an idle account. (An earlier revision vetoed here and on an invented 1% "headroom"
+        # floor, which left the bot permanently flat at max leverage.)
         d.atr_pct = atr_pct(ltf, 14)
         entry = px
-        sl_dist_pct = max(cfg.sl_atr_mult * d.atr_pct, cfg.min_atr_pct)
-        d.sl_distance_pct = sl_dist_pct
         d.liq_distance_pct = spec.liquidation_distance_pct()
-        floor = float(getattr(cfg, "liq_headroom_floor", LIQ_HEADROOM_FLOOR))
+        tick_frac = (spec.price_tick / entry) if entry > 0 else 0.0
+        min_ticks = float(getattr(cfg, "min_stop_ticks", 2.0))
 
-        # 7a stop must clear normal candle noise. ATR *is* the candle-noise measure, so we
-        # require sl_atr_mult >= 1 (the stop is at least one full 5m ATR) plus a small
-        # absolute floor for near-dead markets where ATR collapses toward zero.
-        noise_ok = (d.atr_pct > 0 and cfg.sl_atr_mult >= 1.0
-                    and sl_dist_pct >= max(d.atr_pct, cfg.min_atr_pct))
-        if not gate("noise_floor", noise_ok,
-                    f"atr={d.atr_pct:.4%} sl={sl_dist_pct:.4%} "
-                    f"(need atr>0, sl_atr_mult>=1.0 [now {cfg.sl_atr_mult}], "
-                    f"sl>=max(atr, {cfg.min_atr_pct:.4%}))"):
-            return d
-        # 7b SL must be strictly tighter than the isolated liquidation distance
-        liq_limit = d.liq_distance_pct * cfg.liq_safety_fraction
-        if not gate("inside_liquidation", sl_dist_pct < liq_limit,
-                    f"sl {sl_dist_pct:.3%} >= {cfg.liq_safety_fraction:.0%} of liq "
-                    f"({liq_limit:.3%}); liq dist={d.liq_distance_pct:.3%} at {spec.leverage}x"):
-            return d
-        # 8 absolute headroom floor
-        if not gate("liq_headroom", d.liq_distance_pct >= floor,
-                    f"liq dist {d.liq_distance_pct:.3%} < {floor:.2%} floor "
-                    f"(raise leverage cap to widen it)"):
+        legal = d.liq_distance_pct * cfg.liq_safety_fraction
+        if not gate("inside_liquidation", d.liq_distance_pct > 0 and legal > tick_frac,
+                    f"no room for a stop inside liquidation: liq dist {d.liq_distance_pct:.4%} "
+                    f"at {spec.effective_leverage}x, window {legal:.4%}, "
+                    f"price tick = {tick_frac:.4%} of price"):
             return d
 
-        # -- price levels, snapped to the verified price tick -------------------
-        # Strings are kept as the canonical values sent to the API; floats are only for
-        # comparisons, because float repr (45999.999999999996) would break the signature.
+        want = max(cfg.sl_atr_mult * d.atr_pct, cfg.min_atr_pct)
+        sl_dist_pct = min(want, legal)          # clamp, never veto
+        d.sl_distance_pct = sl_dist_pct
+        d.stop_clamped = want > legal
+        d.noise_warning = (f"stop clamped {want:.3%} -> {legal:.3%} to stay inside liquidation "
+                           f"at {spec.effective_leverage}x (expect frequent stop-outs)"
+                           if d.stop_clamped else "")
+        if d.stop_clamped:
+            log.debug("%s: stop clamped to %.4f%% (ATR wanted %.4f%%)", spec.symbol,
+                      legal * 100, want * 100)
+
+        # must survive tick quantisation: at least min_ticks whole ticks between entry and liq
+        if not gate("tick_resolution", sl_dist_pct >= max(min_ticks * tick_frac, cfg.min_atr_pct * 0.5),
+                    f"legal stop window {sl_dist_pct:.4%} is under {min_ticks:g} price ticks "
+                    f"({tick_frac:.4%} each) — the exchange cannot express this stop"):
+            return d
+
+        # -- price levels, snapped conservatively toward entry so they stay inside ----------
         risk = entry * sl_dist_pct
         reward = risk * cfg.rr_target
         if direction == "LONG":
@@ -305,25 +319,25 @@ class Strategy:
         tp_s = dec(_snap(raw_tp, spec.price_tick), spec.quote_precision)
         d.sl_price, d.tp_price = float(sl_s), float(tp_s)
         d.sl_price_str, d.tp_price_str = sl_s, tp_s
-        if direction == "LONG" and not (d.sl_price < entry < d.tp_price):
+
+        # post-quantisation verification against the documented inequalities
+        liq_px = (entry * (1 - d.liq_distance_pct) if direction == "LONG"
+                  else entry * (1 + d.liq_distance_pct))
+        if direction == "LONG" and not (liq_px < d.sl_price < entry < d.tp_price):
             d.action = "HOLD"
-            d.blocked_by = f"levels inverted after tick rounding (sl={sl_s} px={entry} tp={tp_s})"
+            d.blocked_by = (f"levels invalid after tick rounding "
+                            f"(liq={liq_px:.6g} sl={sl_s} px={entry:.6g} tp={tp_s}) — 30024/30009")
+            log.debug("%s rejected: %s", spec.symbol, d.blocked_by)
             return d
-        if direction == "SHORT" and not (d.tp_price < entry < d.sl_price):
+        if direction == "SHORT" and not (d.tp_price < entry < d.sl_price < liq_px):
             d.action = "HOLD"
-            d.blocked_by = f"levels inverted after tick rounding (tp={tp_s} px={entry} sl={sl_s})"
-            return d
-        # SL must sit inside the estimated liquidation price (docs errors 30024 / 30025)
-        liq_px = entry * (1 - d.liq_distance_pct) if direction == "LONG" else entry * (1 + d.liq_distance_pct)
-        if direction == "LONG" and d.sl_price <= liq_px:
-            d.action = "HOLD"
-            d.blocked_by = f"sl {sl_s} <= estimated liqPrice {liq_px:.6g} (would trip 30024)"
-            return d
-        if direction == "SHORT" and d.sl_price >= liq_px:
-            d.action = "HOLD"
-            d.blocked_by = f"sl {sl_s} >= estimated liqPrice {liq_px:.6g} (would trip 30025)"
+            d.blocked_by = (f"levels invalid after tick rounding "
+                            f"(tp={tp_s} px={entry:.6g} sl={sl_s} liq={liq_px:.6g}) — 30025/30010")
+            log.debug("%s rejected: %s", spec.symbol, d.blocked_by)
             return d
 
+        # TP distance vs liquidation is NOT a documented constraint — TP sits on the profitable
+        # side, away from liquidation. Only warn when TP is unreachable relative to price limits.
         d.reward_risk = cfg.rr_target
         d.action = direction
         return d
