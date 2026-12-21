@@ -55,6 +55,10 @@ class Decision:
     stop_clamped: bool = False          # ATR-preferred stop did not fit inside liquidation
     noise_warning: str = ""
     reward_risk: float = 0.0
+    margin_mode: str = "ISOLATION"
+    preferred_stop_pct: float = 0.0
+    account_equity: float = 0.0
+    notional: float = 0.0
 
     @property
     def tradable(self) -> bool:
@@ -73,7 +77,8 @@ class Decision:
             # not ":.2f" + a literal "%" — the latter printed "0.08%" meaning 8%.
             return (f"{self.action} {self.symbol} qty={self.qty:g} "
                     f"entry~{self.entry_ref:.6g} tp={self.tp_price_str} sl={self.sl_price_str} "
-                    f"(risk {self.sl_distance_pct:.2%} / liq {self.liq_distance_pct:.2%}, "
+                    f"(risk {self.sl_distance_pct:.2%} / liq {self.liq_distance_pct:.2%} "
+                    f"[{self.margin_mode}], "
                     f"reward:risk {self.reward_risk:.2f}, spread {self.spread_bps:.1f}bps"
                     + (f"  [! {self.noise_warning}]" if self.stop_clamped else ""))
         return f"HOLD {self.symbol} — blocked at [{self.first_failed_gate}] {self.blocked_by}"
@@ -162,7 +167,8 @@ class Strategy:
         self.cfg = cfg
 
     def evaluate(self, spec: SymbolSpec, htf: list[dict], ltf: list[dict],
-                 depth: dict, qty: float, mark_price: float = 0.0) -> Decision:
+                 depth: dict, qty: float, mark_price: float = 0.0,
+                 account_equity: float = 0.0) -> Decision:
         cfg = self.cfg
         d = Decision(symbol=spec.symbol, action="HOLD")
         d.gates = []
@@ -280,7 +286,13 @@ class Strategy:
         # floor, which left the bot permanently flat at max leverage.)
         d.atr_pct = atr_pct(ltf, 14)
         entry = px
-        d.liq_distance_pct = spec.liquidation_distance_pct()
+        notional = qty * entry
+        mode = str(getattr(cfg, "margin_mode", "CROSS")).upper()
+        equity = account_equity or getattr(spec, "account_equity", 0.0) or 0.0
+        d.liq_distance_pct = spec.liquidation_distance_pct(mode, equity, notional)
+        d.margin_mode = mode
+        d.account_equity = equity
+        d.notional = notional
         tick_frac = (spec.price_tick / entry) if entry > 0 else 0.0
         min_ticks = float(getattr(cfg, "min_stop_ticks", 2.0))
 
@@ -291,26 +303,46 @@ class Strategy:
                     f"price tick = {tick_frac:.4%} of price"):
             return d
 
-        want = max(cfg.sl_atr_mult * d.atr_pct, cfg.min_atr_pct)
+        basis = str(getattr(cfg, "stop_basis", "margin_pct")).lower()
+        lev = max(spec.effective_leverage, 1)
+        if basis == "margin_pct":
+            # app convention: % of posted margin -> % of price, dividing by leverage
+            want = (float(getattr(cfg, "sl_margin_pct", 30.0)) / 100.0) / lev
+        elif basis == "price_pct":
+            want = float(getattr(cfg, "sl_price_pct", 0.15)) / 100.0
+        else:
+            want = cfg.sl_atr_mult * d.atr_pct
+        want = max(want, cfg.min_atr_pct)
+        d.preferred_stop_pct = want
         sl_dist_pct = min(want, legal)          # clamp, never veto
         d.sl_distance_pct = sl_dist_pct
         d.stop_clamped = want > legal
         d.noise_warning = (f"stop clamped {want:.3%} -> {legal:.3%} to stay inside liquidation "
-                           f"at {spec.effective_leverage}x (expect frequent stop-outs)"
+                           f"at {spec.effective_leverage}x {mode} (expect frequent stop-outs)"
                            if d.stop_clamped else "")
         if d.stop_clamped:
             log.debug("%s: stop clamped to %.4f%% (ATR wanted %.4f%%)", spec.symbol,
                       legal * 100, want * 100)
 
         # must survive tick quantisation: at least min_ticks whole ticks between entry and liq
-        if not gate("tick_resolution", sl_dist_pct >= max(min_ticks * tick_frac, cfg.min_atr_pct * 0.5),
+        # Only tick expressibility is checked here. The ATR/margin floor shaped `want` above;
+        # re-applying it as a minimum on the CLAMPED value would block the very trade the clamp
+        # just made legal (that was a real bug caught by the deterministic clamp test).
+        if not gate("tick_resolution", sl_dist_pct >= min_ticks * tick_frac,
                     f"legal stop window {sl_dist_pct:.4%} is under {min_ticks:g} price ticks "
                     f"({tick_frac:.4%} each) — the exchange cannot express this stop"):
             return d
 
         # -- price levels, snapped conservatively toward entry so they stay inside ----------
         risk = entry * sl_dist_pct
-        reward = risk * cfg.rr_target
+        if basis == "margin_pct":
+            tp_dist = (float(getattr(cfg, "tp_margin_pct", 0.0)) / 100.0) / lev
+            reward = entry * tp_dist if tp_dist > 0 else risk * cfg.rr_target
+        elif basis == "price_pct":
+            # TP expressed the same way as the stop: a price percent, scaled by rr_target
+            reward = entry * (max(cfg.sl_price_pct, 1e-6) / 100.0) * cfg.rr_target
+        else:
+            reward = risk * cfg.rr_target
         if direction == "LONG":
             raw_sl, raw_tp = entry - risk, entry + reward
         else:
