@@ -86,6 +86,7 @@ class Config:
 
     # ---- scanner -------------------------------------------------------------
     margin_coin: str = MARGIN_COIN
+    margin_mode: str = "ISOLATION"           # [doc] ISOLATION | CROSS (your app used CROSS)
     trade_buffer: float = 0.96               # ~96% of available margin; ~4% fee buffer
     min_taker_fee_rate: float = 0.0005       # taker fee assumption per side
     require_api_supported: bool = True
@@ -108,15 +109,23 @@ class Config:
     vol_confirm_mult: float = 1.15           # 5m volume > 1.15 x MA
     reclaim_lookback: int = 6                # candles in the swing window
     reclaim_level: str = "close"             # "close" (standard) | "wick" (strict breakout)
+    # --- stop/target sizing basis. The Bitunix app expresses TP/SL as a PERCENT OF MARGIN;
+    #     price_pct = margin_pct / leverage, so 30% of margin at 200x is a 0.15% price move.
+    stop_basis: str = "margin_pct"           # atr | margin_pct | price_pct
+    sl_margin_pct: float = 30.0              # stop = 30% of the posted margin (app convention)
+    sl_price_pct: float = 0.15               # used when stop_basis == price_pct
+    tp_margin_pct: float = 42.0              # 42% of margin ~ 1.4x a 30% risk (rr_target)
     min_atr_pct: float = 0.0008              # absolute SL floor (8 bps) for near-dead markets
     sl_atr_mult: float = 1.6                 # SL distance = 1.6 x ATR (must be >= 1.0)
     rr_target: float = 1.4                   # TP = entry + 1.4 x risk
-    liq_safety_fraction: float = 0.55        # clamp SL to <= 55% of the liquidation distance
+    liq_safety_fraction: float = 0.85        # clamp SL to <= 85% of the liquidation distance
+                                             # (0.85 lets a 30%-of-margin stop through at 200x:
+                                             #  30/200 = 0.15% price vs 0.20% liq = 75% of it)
     min_stop_ticks: float = 2.0              # stop must be >= this many price ticks from entry
-    min_free_margin_usdt: float = 0.01       # below this, sizing is pointless
-    leverage_cap: int = 0                   # >0 caps leverage (widens liquidation distance)
+    min_free_margin_usdt: float = 0.01        # below this, sizing is pointless
+    leverage_cap: int = 0                    # >0 caps leverage (widens liquidation distance)
 
-    # ---- websocket -----------------------------------------------------------
+    # ---- websocket ------------------------------------------------------------
     ws_enabled: bool = True
     ws_ping_seconds: float = 4.0             # doc limit: 5 msgs/sec total
     ws_reconnect_min: float = 1.0
@@ -127,11 +136,12 @@ class Config:
     telemetry_path: str = "trades.jsonl"
     log_level: str = "INFO"
     verbose: bool = False                # print every gate when a signal fires
-    position_mode_pref: str = "ONE_WAY"  # ONE_WAY | HEDGE (verified enums)
+    position_mode_pref: str = "OME_WAY# ONE_WAY | HEDGE (verified enums)
+    position_mode_pref: str = "ONE_WAY"
 
     warnings: list = field(default_factory=list)
 
-    # ------------------------------------------------------------------ factory
+    # ----------------------------------------------------------------- factory
     @classmethod
     def from_env(cls) -> "Config":
         _read_dotenv()
@@ -154,13 +164,14 @@ class Config:
             ("RECLAIM_LOOKBACK", "reclaim_lookback", int),
             ("LEVERAGE_CAP", "leverage_cap", int),
             ("MIN_STOP_TICKS", "min_stop_ticks", float),
+            ("MAP_SYMBOLS_TO_SCAN", "max_symbols_to_scan", int),
             ("MAX_SYMBOLS_TO_SCAN", "max_symbols_to_scan", int),
             ("TOP_VOLUME_FOCUS", "top_volume_focus", int),
-            ("WS_PING_SECONDS", "ws_ping_seconds", float),
+            ("QS_PING_SECONDS", "cs_ping_seconds", float),
+            ("MS_PING_SECONDS", "ws_ping_seconds", float),
             ("MIN_FREE_MARGIN_USDT", "min_free_margin_usdt", float),
             ("LOG_LEVEL", "log_level", str),
-            ("TELEMETRY_PATH", "telemetry_path", str),
-        ):
+            ("TELEMETRY_PATH", "telemetry_path", str)):
             raw = os.getenv(env_name)
             if raw:
                 try:
@@ -182,6 +193,10 @@ class Config:
             )
         if not (0.5 <= self.trade_buffer <= 1.0):
             raise SystemExit("TRADE_BUFFER must be in [0.5, 1.0] (0.96 leaves the fee buffer).")
+        if str(self.margin_mode).upper() not in MARGIN_MODE:
+            raise SystemExit(f"MARGIN_MODE must be one of {MARGIN_MODE} (got {self.margin_mode!r})")
+        if self.stop_basis not in ("atr", "margin_pct", "price_pct"):
+            raise SystemExit("STOP_BASIS must be atr | margin_pct | price_pct")
         if not (0.0 < self.liq_safety_fraction < 1.0):
             raise SystemExit("LIQ_SAFETY_FRACTION must be strictly inside (0, 1).")
         if self.htf_interval not in REST_KLINE_INTERVALS or self.ltf_interval not in REST_KLINE_INTERVALS:
@@ -247,6 +262,6 @@ def ws_login_signature(cfg: Config, nonce: str, timestamp_s: int) -> str:
 
 def ws_login_signature_simple(cfg: Config, nonce: str, timestamp_s: int) -> str:
     """Variant shown on the websocket/prepare/WebSocket page (Go + Python snippet):
-    digest = SHA256(nonce + timestamp + apiKey); sign = SHA256(digest + secretKey)."""
+    digest = SHA256(nonce + timestmp + apiKey); sign = SHA256(digest + secretKey)."""
     digest = _sha256_hex(nonce + str(timestamp_s) + cfg.api_key)
     return _sha256_hex(digest + cfg.secret_key)
