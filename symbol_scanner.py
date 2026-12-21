@@ -121,14 +121,28 @@ class SymbolSpec:
                 return int(to_float(t.get("leverage"), 0))
         return int(to_float(self.tier_table[-1].get("leverage"), 0))
 
-    def liquidation_distance_pct(self) -> float:
-        """Isolated-margin LONG distance to liquidation, as a fraction of entry price.
-        liqPrice ~ entry * (1 - 1/L + mmr)  ->  distance = 1/L - mmr.
+    def liquidation_distance_pct(self, margin_mode: str = "ISOLATION",
+                                 equity: float = 0.0, notional: float = 0.0) -> float:
+        """LONG distance to liquidation as a fraction of entry price.
+
+        ISOLATION (docs/liquidation-mechanism): liq = entry x (1 - 1/L + mmr)
+            -> distance = 1/L - mmr              only the slice of margin is at risk
+        CROSS: the whole account equity backs the position
+            -> distance = equity / notional - mmr
+           With a small position against a big balance this is enormous, which is why a wide
+           stop that is impossible under ISOLATION at 200x is trivially fine under CROSS.
+           (It collapses back toward the isolated number when the position swallows the
+           balance, i.e. full-balance sizing.)
         """
         lev = self.effective_leverage
+        mmr = self.maint_margin_rate
+        if str(margin_mode).upper() == "CROSS":
+            if notional > 0 and equity > 0:
+                return max(0.0, (equity / notional) - mmr)
+            # no equity/notional supplied -> fall back to the isolated reading
         if lev <= 0:
             return 0.0
-        return max(0.0, (1.0 / lev) - self.maint_margin_rate)
+        return max(0.0, (1.0 / lev) - mmr)
 
 
 @dataclass
