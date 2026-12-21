@@ -76,8 +76,9 @@ class SymbolSpec:
     def leverage(self) -> int:
         """Effective leverage: the contract's verified maxLeverage, optionally capped.
 
-        Capping is the ONLY reliable way to widen the isolated liquidation distance enough
-        that a stop-loss which also clears 5m candle noise can exist at all. 0 = no cap.
+        Capping widens the isolated liquidation distance, which is what lets a stop that also
+        clears 5m candle noise fit. It is a tuning knob, NOT a precondition for trading.
+        0 = no cap.
         """
         if self.leverage_cap and self.leverage_cap < self.max_leverage:
             return max(1, int(self.leverage_cap))
@@ -255,7 +256,6 @@ class SymbolScanner:
         # tier table. Sizing at tier-1 maxLeverage can therefore land the position in a
         # higher tier whose lower ceiling moves liquidation CLOSER than the strategy assumed.
         # executor.open_entry re-reads the applied leverage after change_leverage to catch it.
-        
         return failures
 
     # ---------------------------------------------------------------- scan
@@ -419,8 +419,11 @@ def print_startup_report(rep: ScanReport, cfg: Config) -> None:
         print("  sample rejects: " + ", ".join(f"{sym}({why})" for sym, why in rep.examples[:6]))
     if rep.candidates:
         tight = [c for c in rep.candidates if c.liquidation_distance_pct < 0.01]
-        print(f"  ⚠ {len(tight)}/{len(rep.candidates)} eligible symbols have an isolated "
-              f"liquidation distance under 1.00% at max leverage.")
-        print("    A stop-loss must sit INSIDE that distance, so it will routinely be hit by noise.")
-        print("    Strategy treats liq headroom < 1% as NO-TRADE (strategy.LIQ_HEADROOM_FLOOR).")
+        if tight:
+            print(f"  note: {len(tight)}/{len(rep.candidates)} eligible symbols liquidate under 1.00% "
+                  f"from entry at max leverage.")
+            print("        Those are still TRADEABLE — the stop is clamped inside that distance.")
+            print("        Consequence: stops sit close to the spread, so expect frequent stop-outs")
+            print("        and fee bleed, not liquidation. Tune with SL_ATR_MULT / LIQ_SAFETY_FRACTION,")
+            print("        or cap leverage with LEVERAGE_CAP for wider stops.")
     print("=" * W)
