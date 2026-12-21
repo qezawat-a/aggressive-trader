@@ -44,12 +44,13 @@ NEEDLE_RULES = (
 
 # Regex only where ordering matters: <x>StopType": "MARK"  /  StopType='LAST'
 PAIR_RULES = (
-    # "ISOLATED" in a comment/docstring is legitimate documentation of the trap; only a
-    # quoted value assigned/passed as a margin mode is a real bug.
-    (re.compile(r'marginMode["\']?\s*[:=]\s*["\']ISOLATED["\']'),
+    # Precision over breadth: flag the value WHERE IT WOULD BE SENT, not every quoted mention.
+    # A test label such as  check("no 'ISOLATED' anywhere...", ...)  is documentation, and the
+    # authoritative backstop is check_enums(), which asserts config.MARGIN_MODE exactly.
+    (re.compile(r'(?:marginMode|margin_mode|MARGIN_MODE|positionType)["\']?\s*[:=]\s*\(?\s*["\']ISOLATED["\']'),
      "marginMode value ISOLATED — the Bitunix enum is ISOLATION | CROSS"),
-    (re.compile(r'["\']ISOLATED["\']'),
-     "string literal ISOLATED used in executable code — use ISOLATION"),
+    (re.compile(r'=\s*["\']ISOLATED["\']'),
+     "assigned ISOLATED to a variable — use ISOLATION"),
     (re.compile(r'(?:tp|sl)StopType["\']?\s*[:=]\s*["\'](?:MARK|LAST)["\']'),
      "bare MARK/LAST stop type — must be MARK_PRICE / LAST_PRICE"),
 )
