@@ -122,10 +122,10 @@ class Config:
                                              # (0.85 lets a 30%-of-margin stop through at 200x:
                                              #  30/200 = 0.15% price vs 0.20% liq = 75% of it)
     min_stop_ticks: float = 2.0              # stop must be >= this many price ticks from entry
-    min_free_margin_usdt: float = 0.01        # below this, sizing is pointless
-    leverage_cap: int = 0                    # >0 caps leverage (widens liquidation distance)
+    min_free_margin_usdt: float = 0.01       # below this, sizing is pointless
+    leverage_cap: int = 0                   # >0 caps leverage (widens liquidation distance)
 
-    # ---- websocket ------------------------------------------------------------
+    # ---- websocket -----------------------------------------------------------
     ws_enabled: bool = True
     ws_ping_seconds: float = 4.0             # doc limit: 5 msgs/sec total
     ws_reconnect_min: float = 1.0
@@ -136,12 +136,11 @@ class Config:
     telemetry_path: str = "trades.jsonl"
     log_level: str = "INFO"
     verbose: bool = False                # print every gate when a signal fires
-    position_mode_pref: str = "OME_WAY# ONE_WAY | HEDGE (verified enums)
-    position_mode_pref: str = "ONE_WAY"
+    position_mode_pref: str = "ONE_WAY"  # ONE_WAY | HEDGE (verified enums)
 
     warnings: list = field(default_factory=list)
 
-    # ----------------------------------------------------------------- factory
+    # ------------------------------------------------------------------ factory
     @classmethod
     def from_env(cls) -> "Config":
         _read_dotenv()
@@ -161,17 +160,21 @@ class Config:
             ("RR_TARGET", "rr_target", float),
             ("LIQ_SAFETY_FRACTION", "liq_safety_fraction", float),
             ("RECLAIM_LEVEL", "reclaim_level", str),
+            ("MARGIN_MODE", "margin_mode", str),
+            ("STOP_BASIS", "stop_basis", str),
+            ("SL_MARGIN_PCT", "sl_margin_pct", float),
+            ("SL_PRICE_PCT", "sl_price_pct", float),
+            ("TP_MARGIN_PCT", "tp_margin_pct", float),
             ("RECLAIM_LOOKBACK", "reclaim_lookback", int),
             ("LEVERAGE_CAP", "leverage_cap", int),
             ("MIN_STOP_TICKS", "min_stop_ticks", float),
-            ("MAP_SYMBOLS_TO_SCAN", "max_symbols_to_scan", int),
             ("MAX_SYMBOLS_TO_SCAN", "max_symbols_to_scan", int),
             ("TOP_VOLUME_FOCUS", "top_volume_focus", int),
-            ("QS_PING_SECONDS", "cs_ping_seconds", float),
-            ("MS_PING_SECONDS", "ws_ping_seconds", float),
+            ("WS_PING_SECONDS", "ws_ping_seconds", float),
             ("MIN_FREE_MARGIN_USDT", "min_free_margin_usdt", float),
             ("LOG_LEVEL", "log_level", str),
-            ("TELEMETRY_PATH", "telemetry_path", str)):
+            ("TELEMETRY_PATH", "telemetry_path", str),
+        ):
             raw = os.getenv(env_name)
             if raw:
                 try:
@@ -262,6 +265,6 @@ def ws_login_signature(cfg: Config, nonce: str, timestamp_s: int) -> str:
 
 def ws_login_signature_simple(cfg: Config, nonce: str, timestamp_s: int) -> str:
     """Variant shown on the websocket/prepare/WebSocket page (Go + Python snippet):
-    digest = SHA256(nonce + timestmp + apiKey); sign = SHA256(digest + secretKey)."""
+    digest = SHA256(nonce + timestamp + apiKey); sign = SHA256(digest + secretKey)."""
     digest = _sha256_hex(nonce + str(timestamp_s) + cfg.api_key)
     return _sha256_hex(digest + cfg.secret_key)
