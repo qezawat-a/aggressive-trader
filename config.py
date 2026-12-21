@@ -111,10 +111,10 @@ class Config:
     min_atr_pct: float = 0.0008              # absolute SL floor (8 bps) for near-dead markets
     sl_atr_mult: float = 1.6                 # SL distance = 1.6 x ATR (must be >= 1.0)
     rr_target: float = 1.4                   # TP = entry + 1.4 x risk
-    liq_safety_fraction: float = 0.55        # SL must be < 55% of liquidation distance
-    min_free_margin_usdt: float = 0.5        # below this, sizing is pointless
+    liq_safety_fraction: float = 0.55        # clamp SL to <= 55% of the liquidation distance
+    min_stop_ticks: float = 2.0              # stop must be >= this many price ticks from entry
+    min_free_margin_usdt: float = 0.01       # below this, sizing is pointless
     leverage_cap: int = 0                   # >0 caps leverage (widens liquidation distance)
-    liq_headroom_floor: float = 0.010       # refuse symbols whose liq distance is below this
 
     # ---- websocket -----------------------------------------------------------
     ws_enabled: bool = True
@@ -153,7 +153,7 @@ class Config:
             ("RECLAIM_LEVEL", "reclaim_level", str),
             ("RECLAIM_LOOKBACK", "reclaim_lookback", int),
             ("LEVERAGE_CAP", "leverage_cap", int),
-            ("LIQ_HEADROOM_FLOOR", "liq_headroom_floor", float),
+            ("MIN_STOP_TICKS", "min_stop_ticks", float),
             ("MAX_SYMBOLS_TO_SCAN", "max_symbols_to_scan", int),
             ("TOP_VOLUME_FOCUS", "top_volume_focus", int),
             ("WS_PING_SECONDS", "ws_ping_seconds", float),
